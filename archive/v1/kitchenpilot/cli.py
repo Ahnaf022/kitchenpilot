@@ -141,6 +141,64 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_tune_intraday(args) -> int:
+    """Measure whether same-day data helps forecast the rest of today."""
+    from .core.buckets import to_buckets
+    from .core.intraday import sweep_weight
+
+    if args.synthetic:
+        from .synthetic import generate_orders
+        print("Generating synthetic history (test fixture -- not real data)...")
+        buckets = to_buckets(generate_orders(seed=args.seed), tz=SETTINGS.timezone)
+    else:
+        from .adapters import db
+        buckets = db.load_buckets(args.location_id or SETTINGS.square_location_id)
+        if buckets.empty:
+            print("No buckets in the database. Run backfill first.")
+            return 1
+
+    print(
+        f"Sweeping intraday weights at origins "
+        f"{', '.join(f'{h:02d}:00' for h in args.origin_hours)} "
+        f"over a {args.horizon_hours}h horizon. This replays history once per "
+        f"weight, so it takes a minute.\n"
+    )
+    df = sweep_weight(
+        buckets,
+        origin_hours=tuple(args.origin_hours),
+        horizon_hours=args.horizon_hours,
+        eval_days=args.eval_days,
+    )
+    if df.empty:
+        print("Not enough history to sweep.")
+        return 1
+
+    print(f"{'weight':>7} {'n':>7} {'MAE':>9} {'WAPE':>8} {'skill vs blend':>16}")
+    print("-" * 52)
+    for r in df.sort_values("weight").itertuples(index=False):
+        mark = "  <-- best" if r.weight == df.iloc[0]["weight"] else ""
+        print(
+            f"{r.weight:>7.2f} {r.n:>7} {r.mae:>9.4f} {r.wape * 100:>7.1f}% "
+            f"{r.skill_vs_blend * 100:>+15.2f}%{mark}"
+        )
+
+    best = df.iloc[0]
+    print()
+    if best["weight"] == 0.0 or best["skill_vs_blend"] < 0.01:
+        print(
+            "  VERDICT: leave it off. The partial day carries no usable signal\n"
+            "  here -- anything above ~0 makes the forecast worse. This is a\n"
+            "  property of THIS data, so re-run it after more history lands."
+        )
+    else:
+        print(
+            f"  VERDICT: set weight={best['weight']:.2f} "
+            f"({best['skill_vs_blend'] * 100:+.1f}% MAE skill).\n"
+            f"  Wire it in via KP_INTRADAY_WEIGHT={best['weight']:.2f}"
+        )
+    return 0
+
+
 def cmd_backfill(args) -> int:
     from .jobs.backfill import run
     rows = run(args.location_id, max_years=args.max_years, resume=not args.no_resume)
@@ -198,6 +256,17 @@ def main(argv=None) -> int:
     b.add_argument("--seed", type=int, default=7)
     b.add_argument("--out", help="write per-bucket results to CSV")
     b.set_defaults(fn=cmd_backtest)
+
+    ti = sub.add_parser(
+        "tune-intraday", help="measure if same-day data improves the rest-of-day forecast"
+    )
+    ti.add_argument("--synthetic", action="store_true")
+    ti.add_argument("--location-id")
+    ti.add_argument("--origin-hours", type=int, nargs="+", default=[11, 14, 17])
+    ti.add_argument("--horizon-hours", type=int, default=6)
+    ti.add_argument("--eval-days", type=int, default=120)
+    ti.add_argument("--seed", type=int, default=7)
+    ti.set_defaults(fn=cmd_tune_intraday)
 
     f = sub.add_parser("backfill", help="pull Square order history")
     f.add_argument("--location-id")

@@ -71,7 +71,17 @@ class Forecaster:
     def fit(self, hist: pd.DataFrame):  # pragma: no cover - interface
         raise NotImplementedError
 
-    def predict(self, index: pd.DataFrame) -> pd.DataFrame:  # pragma: no cover
+    def predict(
+        self,
+        index: pd.DataFrame,
+        *,
+        as_of: pd.Timestamp | None = None,
+        observations: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:  # pragma: no cover
+        """``as_of`` / ``observations`` carry same-day information for models
+        that nowcast. Models that don't accept and ignore them, so every model
+        is callable through one interface and the backtest can score them at
+        identical origins."""
         raise NotImplementedError
 
 
@@ -103,7 +113,7 @@ class SeasonalNaive(Forecaster):
         self._open = learn_open_hours(hist, self.open_threshold)
         return self
 
-    def predict(self, index: pd.DataFrame) -> pd.DataFrame:
+    def predict(self, index: pd.DataFrame, *, as_of=None, observations=None) -> pd.DataFrame:
         df = _prep(index)
         lag = pd.Timedelta(weeks=self.lag_weeks)
         preds = []
@@ -268,7 +278,7 @@ class SeasonalBlend(Forecaster):
         )
         return np.clip(base * m_phase * m_month * m_hol * m_trend, 0, None).to_numpy()
 
-    def predict(self, index: pd.DataFrame) -> pd.DataFrame:
+    def predict(self, index: pd.DataFrame, *, as_of=None, observations=None) -> pd.DataFrame:
         df = _prep(index)
         df = df.merge(self._open[["dow", "tod", "is_open"]], on=["dow", "tod"], how="left")
         df["is_open"] = df["is_open"].fillna(False)
@@ -285,3 +295,5 @@ class SeasonalBlend(Forecaster):
         out["model_name"] = self.name
         out["model_version"] = self.version
         return out
+
+

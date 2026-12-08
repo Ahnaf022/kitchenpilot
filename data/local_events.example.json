@@ -1,0 +1,6 @@
+{
+  "_comment": "Dates that move volume for this location but are not public holidays. Copy to data/local_events.json and fill in real dates (USU home games, move-in weekend, graduation, downtown festivals, Gardeners' Market Saturdays). Keys are ISO dates; values are the label stored in volume_buckets.local_event_name. Keys starting with _ are ignored.",
+  "2025-08-23": "USU move-in weekend",
+  "2025-09-06": "USU home game",
+  "2025-05-03": "USU commencement"
+}

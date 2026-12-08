@@ -18,6 +18,7 @@ import pandas as pd
 
 from ..adapters import db
 from ..config import SETTINGS
+from ..core.intraday import IntradayBlend
 from ..core.models import SeasonalBlend, SeasonalNaive
 
 log = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ def run(
     history: pd.DataFrame | None = None,
     now: pd.Timestamp | None = None,
     persist: bool = True,
-    models: tuple = (SeasonalBlend, SeasonalNaive),
+    models: tuple | None = None,
 ) -> pd.DataFrame:
     location_id = location_id or SETTINGS.square_location_id
     tz = SETTINGS.timezone
@@ -60,10 +61,19 @@ def run(
     end = start + pd.Timedelta(days=horizon_days)
     index = build_index(location_id, start, end, mins)
 
+    if models is None:
+        # The candidate and the benchmark always run together, so "did the
+        # model actually help?" stays answerable from production data.
+        models = [SeasonalBlend, SeasonalNaive]
+        if SETTINGS.intraday_weight > 0:
+            models.append(lambda: IntradayBlend(weight=SETTINGS.intraday_weight))
+
     out = []
     for factory in models:
         model = factory().fit(hist)
-        pred = model.predict(index.copy())
+        # Every model accepts as_of/observations; only the nowcaster uses them,
+        # so all three are generated at an identical origin.
+        pred = model.predict(index.copy(), as_of=predicted_at, observations=hist)
         frame = pd.DataFrame({
             "location_id": pred["location_id"],
             "bucket_start": pred["bucket_start"],

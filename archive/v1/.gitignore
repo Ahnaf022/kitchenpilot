@@ -1,0 +1,12 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.kp_backfill_checkpoint.json
+*.csv
+!tests/fixtures/*.csv
+.DS_Store
+
+.venv/

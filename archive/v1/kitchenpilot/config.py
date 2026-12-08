@@ -43,6 +43,12 @@ class Settings:
     # Guard rails so one catering blowout or one dead week can't swing a forecast.
     trend_clip_low: float = field(default_factory=lambda: float(_env("KP_TREND_CLIP_LOW", "0.6")))
     trend_clip_high: float = field(default_factory=lambda: float(_env("KP_TREND_CLIP_HIGH", "1.6")))
+    # How much of today's observed over/under-performance carries into the rest
+    # of today. 0 = off, which is the correct default until `tune-intraday`
+    # proves otherwise on real history. See core/intraday.py.
+    intraday_weight: float = field(
+        default_factory=lambda: float(_env("KP_INTRADAY_WEIGHT", "0"))
+    )
 
     @property
     def square_base_url(self) -> str:

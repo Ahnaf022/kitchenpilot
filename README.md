@@ -1,246 +1,342 @@
-# KitchenPilot v1 — Rush Prediction Engine
+# KitchenPilot — Phase 1: ingestion, bucketing, item mix
 
-Predicts ticket volume per 30-minute window for a single restaurant from Square
-order data, and — the part that actually matters — **scores itself continuously**
-so the error rate is always visible and trending.
+Clean historical order data from Square, flowing into a 15-minute demand grid,
+plus a profile of **what comes out of the kitchen during a rush of a given
+shape**.
 
-No dashboard, no LLM layer, no staffing suggestions. Those come after the engine
-is proven accurate.
+**Phase 1 is data only.** No model, no webhook listener, no API layer. Those come
+after the data here is verified. See [Not in Phase 1](#not-in-phase-1).
+
+> This is the second iteration. v1 lived in this repo's git history and in
+> `archive/v1/`. What survived the rewrite is listed in
+> [Carried over from v1](#carried-over-from-v1).
 
 ---
 
-## Status
+## Quickstart
 
-| Deliverable | State |
+```bash
+uv venv --python 3.12
+uv pip install -e ".[dev,extras]"
+cp .env.example .env
+cp data/menu.example.json data/menu.json    # then put the real menu in it
+```
+
+No `uv`? On CachyOS/Arch: `paru -S uv`. Or `curl -LsSf https://astral.sh/uv/install.sh | sh`.
+Without `uv` at all, `python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,extras]"` works.
+
+Synthetic history — no Square account needed:
+
+```bash
+export KP_LOCATION_ID=LSIM0001
+uv run kp seed --years 2       # 2 years of Square-shaped orders with line items
+uv run kp pipeline             # bucket -> items -> mix
+uv run kp stats
+uv run kp rush --dow 4 --daypart dinner --band high --orders 40
+```
+
+Real history from Square: see [SQUARE_ACCESS.md](SQUARE_ACCESS.md).
+
+```bash
+uv run kp doctor               # what's configured, what's missing, what to run next
+uv run kp backfill
+uv run kp pipeline
+uv run kp stats
+```
+
+---
+
+## Commands
+
+| | |
 |---|---|
-| Normalizer + gap-free time series | done, tested |
-| Baseline model + benchmark | done, beats benchmark by ~25% on fixture data |
-| Accuracy tracking (MAE / WAPE / bias, by horizon) | done, CLI report |
-| Rolling-origin backtest | done — gives a real accuracy number **today** |
-| Postgres/Supabase schema | done, with leakage guard enforced in-DB |
-| Square client + chunked backfill | done, **untested against a live account** |
-| Webhook receiver | done, **untested against a live account** |
-
-Everything except the two Square-facing pieces runs and is tested right now
-against a synthetic fixture. Those two need credentials — see
-[`SQUARE_ACCESS.md`](SQUARE_ACCESS.md).
+| `kp doctor` | What's configured, what's missing, and the next step to run |
+| `kp init` | Create schema, register the location and its service hours |
+| `kp seed` | Generate synthetic history. No credentials needed |
+| `kp backfill` | Pull real history from the Square Orders API |
+| `kp bucket` | `raw_orders` → `volume_buckets` (15-minute grid) |
+| `kp items` | Parse stored order payloads → `raw_order_items`. **Makes no Square calls** |
+| `kp mix` | `raw_order_items` → `item_buckets` → `item_mix_profile` |
+| `kp pipeline` | `bucket` → `items` → `mix`, in order |
+| `kp stats` | Row counts, date range, orders/day min/max/mean |
+| `kp rush` | What gets ordered during a rush of this shape |
 
 ---
 
-## Quick start
+## What gets ordered during a rush
+
+```
+$ kp rush --dow 4 --daypart dinner --band high --orders 40
+
+Fri dinner, high volume  (7-31 orders per 15 min, n=557 buckets)
+
+  item                 cat        share  per order   attach
+  -------------------- -------- ------- ---------- --------
+  Fries                side      16.5%       0.52   46.7%
+  Fountain Soda        drink     10.4%       0.32   30.2%
+  Classic Smash        burger    10.2%       0.32   29.8%
+  ...
+
+  Prep list for 40 orders in this window:
+      21  x  Fries
+      13  x  Fountain Soda
+      13  x  Classic Smash
+```
+
+### Why it is conditioned on volume, not just time
+
+Mix shifts under pressure. When the line is slammed, share moves toward the fast,
+simple items and away from the fussy ones. On the synthetic fixture, comparing
+quiet Friday dinners to slammed ones:
+
+| item | quiet | slammed | shift |
+|---|---:|---:|---:|
+| Classic Smash | 7.4% | 10.2% | **+38%** |
+| Fries | 13.4% | 16.5% | **+23%** |
+| BBQ Brisket | 3.9% | 2.6% | **−35%** |
+| Side Salad | 1.9% | 1.3% | **−34%** |
+
+A profile keyed only on day and daypart averages that away and tells you the
+same thing about a dead Tuesday and a 31-order Friday peak. So the conditioning
+key is `(day_of_week, daypart, volume_band)`.
+
+`volume_band` is a tercile of order count **within** that day and daypart, taken
+over open buckets that actually sold something — via `CUME_DIST`, not `NTILE`.
+Order counts are small integers with heavy ties, and `NTILE` splits a tie across
+bands to keep group sizes equal, which produced overlapping bands (a 1-order
+bucket landing in `high`) and made the thresholds useless. `CUME_DIST` gives
+tied values the same rank, so bands are contiguous ranges — uneven in size,
+which is the honest result for discrete counts.
+
+`volume_band_thresholds` maps a **predicted** order count back onto a band, so
+the profile works forward and not only in hindsight:
+
+```
+low    1-2  orders/15min   n=376
+mid    3-6                 n=572
+high   7-31                n=557
+```
+
+> **`volume_band` is descriptive, never a model input.** It is derived from the
+> bucket's own `order_count`. Feeding it to a forecaster leaks the label.
+
+---
+
+## Schema
+
+Every table is keyed by `(tenant_id, location_id, …)` even though one tenant
+exists today. Retrofitting those columns later means migrating a multi-year
+table *and* rewriting every query.
+
+### `raw_orders`
+
+One row per Square order. PK `(tenant_id, location_id, order_id)`.
+
+| column | notes |
+|---|---|
+| `created_at` | UTC, as Square reports it |
+| `created_at_local` | location wall clock — **the bucketing key** |
+| `closed_at` | nullable; kept for later ticket-time features |
+| `state` | `COMPLETED` / `OPEN` / `CANCELED` / `DRAFT` |
+| `source_channel` | `pos` / `kiosk` / `online` / … normalized from `Order.source.name` |
+| `total_amount_cents` | minor units, `BIGINT`. Never a float |
+| `version` | resolves upsert conflicts; a stale replay never reverts a row |
+| `raw_payload` | full order JSON, unparsed |
+
+Three of these earn their space:
+
+- **`state`** — Square returns canceled orders. Counting them inflates volume
+  and trains the model on orders that never hit the line.
+- **`created_at_local`** — day-of-week and hour-of-day are local concepts for a
+  restaurant. Bucketing in UTC shifts every feature by 6–7 hours.
+- **`raw_payload`** — this is what made item ingestion free. `kp items` derived
+  267k line items from two years of stored payloads with **zero** Square calls.
+  Had v1's decision to skip item ingestion also skipped the payload, that would
+  have been a second two-year backfill.
+
+### `volume_buckets`
+
+15-minute demand grid. PK `(tenant_id, location_id, bucket_start)`.
+
+- Buckets are **half-open** `[start, start + 15m)` in local time.
+- The spine is **dense**: every slot exists, including zeros. A model that never
+  sees a lull cannot predict one.
+- Closed hours are flagged with `is_open`, not deleted — the grid stays regular
+  so the window functions stay exact.
+
+Rolling columns, all strictly backward-looking with the **current bucket
+excluded** (including it leaks the label):
+
+| column | definition |
+|---|---|
+| `roll7_same_slot_avg` | same slot-of-day, previous 7 days |
+| `roll30_same_slot_avg` | same slot-of-day, previous 30 days |
+| `roll4_same_slot_dow_avg` | same slot **and weekday**, previous 4 weeks |
+| `roll30_daily_total_avg` | daily order total, previous 30 days (level/trend) |
+
+### Item tables
+
+| table | shape |
+|---|---|
+| `menu_items` | dimension; `item_key` is the Square `catalog_object_id` when present, else a slug of name\|variation |
+| `raw_order_items` | one row per order line; `created_at_local` and `state` denormalized so mix bucketing needs no join |
+| `item_buckets` | **sparse** (bucket, item) pairs that actually sold |
+| `item_mix_profile` | shares, attach rates and units-per-order by `(dow, daypart, volume_band)` |
+| `volume_band_thresholds` | maps a predicted order count onto a band |
+
+`item_buckets` is sparse on purpose: dense would be ~70k buckets × ~20 items =
+1.4M rows, ~90% zeros. The volume model needs a dense grid; a mix model needs
+observed shares.
+
+### Supporting tables
+
+`locations` · `business_hours` · `calendar_days` · `backfill_runs`
+
+---
+
+## The calendar
+
+Four merged sources:
+
+1. **USU academic phase** — `in_session` / `finals` / `break` / `summer` /
+   `closed_term`, plus `days_since_term_start` and `is_term_first_week`. This is
+   the strongest exogenous regressor available here, and it is why the seeder's
+   seasonality is term-driven rather than month-driven. On the fixture it swings
+   mean daily orders from **165 in session to 91 in summer**, and welcome week
+   runs **+24%** over baseline. Month-of-year would make a model learn "January
+   is slow" when the fact is "the dorms are empty until the 5th."
+2. **Public holidays** — the `holidays` package when installed (US + state, so
+   Pioneer Day appears); otherwise a built-in federal + Utah calculator, so
+   `is_holiday` is never silently all-false.
+3. **Restaurant observances** — Valentine's, Mother's Day, Father's Day,
+   Halloween, Christmas Eve, New Year's Eve. Not public holidays, and no holiday
+   package flags them, but Mother's Day outranks most federal holidays on covers.
+4. **Local events** — not hardcoded. Copy `data/local_events.example.json` to
+   `data/local_events.json` and fill in real dates. A USU home game or move-in
+   weekend moves downtown Logan more than Columbus Day ever will.
+
+Term dates in `transform/usu_calendar.py` were verified against the USU catalog
+on 2026-09-11 for 2025-26, 2026-27 and Spring 2025. **Fall 2024 is unverified** —
+that catalog page is no longer public. Re-check it if a backfill reaches back
+that far and the term boundary matters.
+
+---
+
+## Square rate limiting
+
+Square publishes **no QPS figure and no leaky-bucket headers**. Their documented
+model is reactive: `429 RATE_LIMITED`, back off with exponential backoff plus
+jitter. Proactive throttling can therefore only ever be a guess:
+
+1. **Sequential paging, no concurrency.** One location over two years is roughly
+   150 pages — a couple of minutes. Parallelism buys nothing and is the fastest
+   way to eat a 429.
+2. **Conservative client-side token bucket**, default 8 req/s, `SQUARE_MAX_RPS`.
+   Insurance, not a documented quota.
+3. **Exponential backoff with full jitter** on 429 and 5xx: base 1s, cap 60s,
+   6 attempts. `Retry-After` honored if present, though Square doesn't document
+   sending one.
+4. **Monthly windows with checkpointing** in `backfill_runs`, so a crash or
+   exhausted retry budget resumes at the last completed window instead of
+   restarting from two years ago. Also keeps SearchOrders cursors short-lived.
+5. A failed window is recorded and the run **continues** — one bad month does not
+   abandon the backfill. Re-run to retry only the failures.
+
+Idempotency comes from the upsert, not from Square: re-running any window, or the
+whole range, converges to the same rows.
+
+Constraints honored: `limit` max 1000 (default 500), max 10 `location_ids` per
+request, `sort_field` must match the `date_time_filter` field.
+
+---
+
+## Storage backends
+
+`storage/base.py` defines `OrderStore`. Nothing in ingestion or transform knows
+which engine is behind it.
+
+- **`duckdb`** — the default and intended production backend.
+- **`sqlite`** — stdlib, no wheels. It proves `OrderStore` is a real seam (a
+  second backend dropping in is the same property that makes the eventual
+  Postgres swap a swap and not a rewrite), and keeps the pipeline runnable where
+  DuckDB can't be installed. Not tuned for two years of analytical scans.
+
+Pick one with `--backend`, or let it infer from the `KP_DB_PATH` suffix. Each
+backend owns its dialect file; Postgres is a third sibling.
+
+---
+
+## Tests
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-# Prove the engine works with no Square account and no database:
-python -m kitchenpilot.cli backtest --synthetic
-
-# Check what config is still missing:
-python -m kitchenpilot.cli doctor
-
-pytest -q
+uv run pytest
 ```
 
-Once credentials exist:
+Every test loops over all available backends, so with DuckDB installed the same
+assertions cover both engines. 28 tests:
 
-```bash
-cp .env.example .env          # fill it in
-psql "$DATABASE_URL" -f sql/001_schema.sql
-python -m kitchenpilot.cli backfill --max-years 2
-python -m kitchenpilot.cli backtest        # now on real history
-python -m kitchenpilot.cli predict
-uvicorn app.main:app --reload --port 8000  # webhook receiver
-python -m kitchenpilot.cli accuracy        # live accuracy trend
-```
+- **Idempotency** — backfill twice, row count unchanged; duplicates within one
+  batch collapse; higher `version` wins and a stale replay does not revert;
+  completed windows skipped on resume; a failed window is recorded while the
+  others still load; paging reaches every order.
+- **Bucket boundaries** — exact edges and one millisecond before them; half-open
+  never double-counts; midnight splits days; **local time, not UTC**; dense
+  spine including zeros; canceled excluded by default; rolling columns exclude
+  the current bucket; `is_open` tracks service hours; calendar flags land.
+- **Item mix** — `item_key` stable across renames; items parse from stored
+  payloads; re-parse is idempotent; unknown items kept as `other` not dropped;
+  `item_buckets` sparse and reconciling; canceled items excluded; shares sum to
+  1.0 per context; `qty_per_order` converts to a prep quantity; **mix shifts
+  between volume bands**; band ranges contiguous, never overlapping.
+
+If no package index is reachable, `python tools/run_tests.py` runs the same tests
+with the stdlib only. `pytest` is the supported path.
 
 ---
 
-## Six design calls I made, and why
+## Carried over from v1
 
-These are the places the kickoff spec and this implementation differ. Push back
-on any of them.
+| from v1 | where it went |
+|---|---|
+| `calendar_usu.py` | `transform/usu_calendar.py` — stdlib rewrite, dates re-verified, wired into `calendar_days` and `volume_buckets` |
+| `core/metrics.py` | `metrics.py` — stdlib rewrite. WAPE as the headline %, guarded MAPE, bias tracked separately. Unused in Phase 1; Phase 2 starts with it |
+| `core/intraday.py` | [`docs/findings-intraday.md`](docs/findings-intraday.md) — the code needed v1's model layer, but the measured negative result is worth more than the feature |
+| `SQUARE_ACCESS.md` | kept, commands updated |
+| gamma-Poisson arrivals | `seed.py` — overdispersed bucket counts, so a model can't cheat on unrealistically tidy variance |
+| Postgres leakage guard | noted in SQUARE_ACCESS.md for Phase 3: `CHECK (predicted_at < bucket_start)` plus append-only triggers |
 
-### 1. MAPE is kept but guarded; WAPE is the headline percentage
-
-The spec asked for MAE/MAPE. MAE stays as the headline absolute number. MAPE is
-computed but only over buckets with ≥5 actual tickets, and the report says what
-fraction of data that covers.
-
-Reason: this series is mostly near-zero by construction. A 2:30pm Tuesday with 1
-real ticket and a forecast of 2 scores 100% error, and twenty of those drown out
-a perfectly forecast Friday dinner. MAPE is also asymmetric — a model can lower
-it just by forecasting low, which is the exact wrong bias for staffing. And it's
-undefined at zero, which this series is full of.
-
-**WAPE** (`sum|error| / sum|actual|`) aggregates before dividing, so the dinner
-rush drives the number the way it drives the kitchen. That's the percentage to
-quote to a GM. On the fixture: WAPE 51.6% vs a raw MAPE that would read far worse
-while describing the same forecast.
-
-**Bias** (mean signed error) is tracked separately and matters as much as
-magnitude. Off by 3 in both directions is noise; under by 3 every Friday is a
-staffing failure with a cause.
-
-### 2. Nothing ships without beating seasonal-naive
-
-`SeasonalNaive` — "same weekday, same slot, last week" — is implemented, logged
-in production alongside the real model, and is the bar. Most restaurant demand
-forecasts never beat this; they just never measured against it. `backtest`
-prints a verdict, and it says `do NOT ship` when the lookup table wins.
-
-Current fixture result: **+24.5% MAE skill**. That's the number to beat with
-anything heavier later.
-
-### 3. You don't have to wait for webhooks to know the error rate
-
-The spec framed accuracy as accumulating after go-live. Backfill already
-contains the answer. `core/backtest.py` replays history with strict
-rolling-origin discipline — at each origin the model refits on *only* prior data
-— and produces the same metrics the live loop will. Day one, not week six.
-
-The live log then confirms the backtest instead of being the first evidence of
-anything.
-
-### 4. Month-of-year is shrunk hard, and USU calendar does the real work
-
-With ~1 year of history there is exactly **one** observation of "November".
-Taking its ratio at face value is fitting noise and calling it seasonality.
-
-Every multiplier is pulled toward 1.0 by `n / (n + k)`. On the fixture, month
-multipliers all land in 0.98–1.06 — the model correctly declined to invent
-seasonality it can't yet see. As years accumulate the same code trusts them
-more, no changes needed.
-
-What it *can* see is the **Utah State academic calendar**. For a downtown Logan
-restaurant, ~28k students arriving and leaving is the dominant exogenous driver,
-and it's a known-in-advance step function rather than something to infer from two
-noisy years. On the fixture the model recovered it cleanly:
-
-```
-in_session 1.44   finals 1.06   break 0.96   closed_term 0.93   summer 0.84
-```
-
-USU phase is fit *before* month-of-year (they're collinear in Logan — "January"
-and "spring semester starts" are nearly the same event), and month is then fit
-on the residual so the effect isn't double-counted.
-
-Dates live in `calendar_usu.py` as a plain table. **The 2024–25 entries are
-approximate** — verify them if backfill reaches that far.
-
-### 5. Bucket on `created_at`, never `closed_at`
-
-Rush is kitchen load: it starts when the ticket fires, not when the guest
-settles. A table open 40 minutes would land its demand in the wrong window.
-`closed_at` also lags in ways documented in Square's own developer forums.
-`payment.updated` is still ingested — it confirms an order, it doesn't place it
-in time.
-
-### 6. Service hours are learned, not hardcoded
-
-A `(weekday, slot)` counts as open when ≥25% of historical observations saw a
-ticket. Hours change — summer hours, a killed slow Monday — and hardcoded ones
-mean the accuracy report quietly rots. Closed buckets forecast exactly 0 and are
-excluded from scoring, because scoring a forecast into a closed window flatters
-the metrics.
-
-Related: the bucket grid is **zero-filled**. If you only store buckets that had
-orders, the model never learns the dead hours *and* every over-prediction into an
-empty window silently disappears from the error rate.
+Not carried: the FastAPI app, webhook receiver, `core/models.py` and `backtest.py`
+(Phase 2/3, and this iteration's schema differs), 30-minute buckets, pandas/numpy.
 
 ---
 
-## Integrity guarantees
+## Known limitations
 
-The accuracy log is worthless if it can be massaged, so three things are enforced
-rather than trusted:
-
-1. **`CHECK (predicted_at < bucket_start)`** in Postgres. A prediction not made
-   strictly before its window is a lookup, not a forecast. Enforced in the DB so
-   no future code path can bypass it. (This constraint caught a real off-by-one
-   in the backtest during development — see `test_backtest_never_leaks`.)
-2. **`predictions` is append-only** — a trigger rejects UPDATE and DELETE.
-   Re-scoring writes to a separate `prediction_scores` table.
-3. **Horizon is recorded per row.** A forecast made 30 minutes out and one made 7
-   days out are different products with different error rates; averaging them
-   hides both.
-
-## Webhook correctness
-
-Square does not guarantee ordering or exactly-once delivery, and retries for up
-to 24 hours. Handled explicitly:
-
-- **Signature** verified over the **raw** body before any parsing
-  (`HMAC-SHA256(key, notification_url + body)`, base64, constant-time compare).
-  Parse-then-reserialize breaks it every time. `SQUARE_NOTIFICATION_URL` is
-  configured, not reconstructed — a proxy adding a port or a trailing slash
-  produces valid-looking requests that never verify.
-- **Dedupe** on Square's `event_id` at the raw-landing primary key.
-- **Out-of-order guard**: order upserts apply only `where version <= excluded.version`,
-  so a late stale `order.updated` can't clobber a newer one.
-- **Fast ack**: raw event lands, 200 returns, processing happens in a background
-  task. Square counts ~10s as a timeout.
-- **Reconcile job** re-pulls a recent window from the Orders API, because a
-  dropped notification should cost minutes of accuracy, not forever.
+- **DST.** A dense local-time spine has 96 slots every day, so spring-forward
+  leaves an empty hour and fall-back folds two real hours into one. Both land at
+  ~2am when the restaurant is closed. Wall-clock is the right grid for staffing;
+  a deliberate trade, not an oversight.
+- **Item categories come from `data/menu.json`**, because Square's Orders API
+  does not return them — they live in the Catalog API. A catalog sync is the
+  proper fix. Unrecognized items ingest as `other`, never dropped.
+- **`menu_items.item_name` uses `MAX()`** across rows sharing an `item_key`.
+  Identical for one-name-per-key; a renamed item picks the alphabetically-last
+  name until that catalog sync exists.
+- **Sandbox has no history.** See SQUARE_ACCESS.md.
+- **Full rebuild.** `kp bucket` / `kp mix` rebuild the whole location. At this
+  size it takes seconds. It becomes incremental when it stops being fast.
+- **Location timezone comes from `KP_LOCATION_TZ`**, not from Square's Location
+  object. Fine for one location; `GET /v2/locations` should populate it once
+  there are several.
+- **`pytz` is pinned as a hard dependency** because DuckDB's Python client needs
+  it for `TIMESTAMPTZ` conversion and does not declare it itself. Without it,
+  every DuckDB query touching `created_at` fails with
+  `Required module 'pytz' failed to import`. The SQLite backend doesn't need it.
 
 ---
 
-## Layout
+## Not in Phase 1
 
-```
-kitchenpilot/
-  config.py            env-driven settings
-  calendar_usu.py      USU academic calendar + Utah holidays
-  synthetic.py         test fixture — realistic, NOT a simulator
-  core/                pure pandas, no DB, no network — all unit-tested
-    buckets.py         orders -> gap-free 30-min series; learned open hours
-    models.py          SeasonalNaive (benchmark) + SeasonalBlend (candidate)
-    metrics.py         MAE / WAPE / sMAPE / guarded MAPE / bias
-    backtest.py        rolling-origin replay + head-to-head
-  adapters/            everything that touches the outside world
-    square_client.py   Connect v2: locations, SearchOrders, earliest-order probe
-    normalize.py       Square JSON -> flat rows
-    webhooks.py        signature verification
-    db.py              Postgres repository
-  jobs/                backfill / predict / process_events
-app/main.py            FastAPI receiver + /predictions
-sql/001_schema.sql     schema, constraints, accuracy views
-```
-
-`core/` deliberately knows nothing about Square or Postgres. That's why the whole
-model can be tested with no credentials and no database.
-
----
-
-## Known gaps
-
-- **No `0–4h` horizon band yet.** Backtest origins are daily at 4am, so the
-  shortest horizon to a service bucket is ~7h. Intraday re-forecasting (predict
-  at 11am for the 6pm rush, using the morning's actuals) is the obvious next win
-  and is where a rush-prediction tool earns its keep operationally.
-- **Ticket count is a proxy for kitchen load.** A 6-top and a single coffee are
-  one ticket each. `item_qty` is already collected; a weighted load target is a
-  cheap upgrade once someone can say what the real constraint is (grill? fry?
-  expo?).
-- **Square pieces are unexercised.** Written to spec against current docs, but
-  no live call has been made.
-
-## Next, in order
-
-1. Get sandbox credentials, run `backfill` against sandbox, confirm the client
-   paginates and chunks correctly.
-2. Point at production read-only, backfill real history, re-run `backtest`. The
-   real accuracy number replaces the fixture number.
-3. Stand the webhook receiver up behind a tunnel, confirm signature verification
-   against real Square traffic, watch `accuracy` for two weeks.
-4. **Only then** evaluate gradient-boosted trees or Prophet — as a documented
-   delta against the logged baseline, not a default.
-
-## Sources
-
-- [Square Orders API — SearchOrders](https://developer.squareup.com/reference/square/orders-api/search-orders)
-- [SearchOrdersDateTimeFilter — filter field must match sort field](https://developer.squareup.com/reference/square/objects/SearchOrdersDateTimeFilter)
-- [Square Webhooks — overview, retries, `event_id` idempotency, no ordering guarantee](https://developer.squareup.com/docs/webhooks/overview)
-- [Verify and Validate an Event Notification](https://developer.squareup.com/docs/webhooks/step3validate)
-- [USU 2025–2026 academic calendar](https://catalog.usu.edu/pages/Kd7pupqwliIF8RdAbYhx)
-- [USU 2026–2027 academic calendar](https://catalog.usu.edu/pages/BE3eydcZFJn50bDP0zEQ)
+Model, feature engineering, webhook listener, FastAPI layer, multi-location
+rollups, Postgres backend, Catalog API sync. Next session starts from the
+verified data here.

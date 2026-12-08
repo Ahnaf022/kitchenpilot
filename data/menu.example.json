@@ -1,0 +1,43 @@
+{
+  "_comment": "GENERIC gourmet-burger menu. This is NOT Cooks Underground's real menu — it exists so the item-mix pipeline has something to chew on before real Square data arrives. Copy to data/menu.json and replace with the real menu; `category` is also what maps live Square line items to a category, since Square's Orders API does not return one. Keys starting with _ are ignored.",
+
+  "_fields": {
+    "base_share": "share of its category's units, normalized automatically — exact sums not required",
+    "rush_bias": ">1 means the item gains share when the line is slammed (fast, simple, travels well); <1 means it loses share (fussy, slow, made to order). This is the effect the mix profile is built to detect.",
+    "price_cents": "typical line total per unit"
+  },
+
+  "categories": {
+    "burger": { "units_per_order": 1.35, "attach_rate": 1.0 },
+    "side":   { "units_per_order": 1.1,  "attach_rate": 0.72 },
+    "drink":  { "units_per_order": 1.05, "attach_rate": 0.63 },
+    "shake":  { "units_per_order": 1.0,  "attach_rate": 0.17 }
+  },
+
+  "items": [
+    { "name": "Classic Smash",     "category": "burger", "price_cents": 1150, "base_share": 0.20, "rush_bias": 1.30 },
+    { "name": "Double Smash",      "category": "burger", "price_cents": 1450, "base_share": 0.18, "rush_bias": 1.20 },
+    { "name": "Bacon Cheddar",     "category": "burger", "price_cents": 1550, "base_share": 0.14, "rush_bias": 0.95 },
+    { "name": "Patty Melt",        "category": "burger", "price_cents": 1450, "base_share": 0.09, "rush_bias": 0.92 },
+    { "name": "Mushroom Swiss",    "category": "burger", "price_cents": 1495, "base_share": 0.10, "rush_bias": 0.85 },
+    { "name": "Green Chile",       "category": "burger", "price_cents": 1525, "base_share": 0.09, "rush_bias": 0.88 },
+    { "name": "Black Bean",        "category": "burger", "price_cents": 1395, "base_share": 0.07, "rush_bias": 0.90 },
+    { "name": "BBQ Brisket",       "category": "burger", "price_cents": 1695, "base_share": 0.07, "rush_bias": 0.78 },
+    { "name": "Truffle Burger",    "category": "burger", "price_cents": 1795, "base_share": 0.06, "rush_bias": 0.70 },
+
+    { "name": "Fries",             "category": "side",   "price_cents": 450,  "base_share": 0.55, "rush_bias": 1.15 },
+    { "name": "Garlic Parm Fries", "category": "side",   "price_cents": 650,  "base_share": 0.18, "rush_bias": 0.90 },
+    { "name": "Onion Rings",       "category": "side",   "price_cents": 650,  "base_share": 0.14, "rush_bias": 0.85 },
+    { "name": "Tots",              "category": "side",   "price_cents": 495,  "base_share": 0.07, "rush_bias": 1.05 },
+    { "name": "Side Salad",        "category": "side",   "price_cents": 550,  "base_share": 0.06, "rush_bias": 0.80 },
+
+    { "name": "Fountain Soda",     "category": "drink",  "price_cents": 325,  "base_share": 0.42, "rush_bias": 1.10 },
+    { "name": "Craft Root Beer",   "category": "drink",  "price_cents": 450,  "base_share": 0.20, "rush_bias": 1.00 },
+    { "name": "Iced Tea",          "category": "drink",  "price_cents": 325,  "base_share": 0.20, "rush_bias": 1.00 },
+    { "name": "Lemonade",          "category": "drink",  "price_cents": 375,  "base_share": 0.18, "rush_bias": 0.98 },
+
+    { "name": "Vanilla Shake",     "category": "shake",  "price_cents": 750,  "base_share": 0.38, "rush_bias": 0.75 },
+    { "name": "Chocolate Malt",    "category": "shake",  "price_cents": 795,  "base_share": 0.34, "rush_bias": 0.72 },
+    { "name": "Seasonal Shake",    "category": "shake",  "price_cents": 850,  "base_share": 0.28, "rush_bias": 0.65 }
+  ]
+}
